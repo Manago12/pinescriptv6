@@ -1,0 +1,190 @@
+//@version=6
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//
+// Entropic Time & Deformed Neural Dynamics (ETDND)
+// A market translation of Weberszpil & Sotolongo-Costa,
+// "Entropic Time, Psychophysics, and Deformed Neural Dynamics" (arXiv:2606.29427v1).
+//
+// The paper separates three temporal notions; this indicator mirrors them for a price series:
+//   t   -> coordinate time      : the chart's bar/clock time (external).
+//   tau -> entropic time        : an internal clock reconstructed from entropy production,
+//                                 tau = (dS / lambda)^(1/gamma)                          [Eq. 3]
+//   Psi -> subjective time      : Weber-Fechner log compression of the entropic clock,
+//                                 Psi ~ A ln(tau/tau0)                                   [Eq. 13]
+//
+// Market mapping:
+//   * Market entropy (disorder) = normalized Shannon entropy of the recent return
+//     distribution  -> the source of entropy production dS.                             [Sec. 2]
+//   * Systemic vs neural split of dS avoids the paper's bootstrap circularity.           [Sec. 2.2, Eq. 4]
+//   * A deformed leaky integrate-and-fire (LIF) neuron integrates a momentum "current"
+//     in entropic time, with a conformable order alpha                                   [Eq. 25]
+//     and a Tsallis q-deformation                                                        [Eq. 31]
+//     reshaping the effective integration step. Threshold crossings "fire" spikes,
+//     which serve as the indicator's bull/bear signals.                                  [Sec. 5-7]
+
+indicator(title = "Entropic Time & Deformed Neural Dynamics", shorttitle = "ETDND", overlay = false, max_bars_back = 300, precision = 3)
+
+// ————— Constants
+float  Z_MAX        = 3.0                 // return z-score range used to bin the histogram
+float  V_REST       = 0.0                 // LIF resting potential (Eq. 24 analogue)
+float  SPIKE_LEVEL  = 1.08                // y-position for spike markers in the pane
+
+color  COLOR_BULL   = #26A69A             // upward fire / bullish
+color  COLOR_BEAR   = #EF5350             // downward fire / bearish
+color  COLOR_CALM   = #2962FF             // low market entropy (ordered)
+color  COLOR_HOT    = #FF6D00             // high market entropy (disordered)
+color  COLOR_CLOCK  = #AB47BC             // entropic clock speed
+color  COLOR_PSI    = #FFCA28             // Weber-Fechner perceived pace
+
+// ————— Inputs
+string GRP_ENT      = "1 · Entropic time (market entropy)"
+string GRP_NEURON   = "2 · Deformed LIF neuron"
+string GRP_VIS      = "3 · Display"
+
+int    entropyLenInput = input.int(60, "Return window (entropy)", minval = 10, maxval = 200, group = GRP_ENT, tooltip = "Bars used to build the return distribution whose Shannon entropy measures market disorder.")
+int    binsInput       = input.int(12, "Histogram bins", minval = 3, maxval = 50, group = GRP_ENT)
+int    atrLenInput     = input.int(14, "Activity length (ATR)", minval = 1, maxval = 100, group = GRP_ENT)
+float  lambdaInput     = input.float(1.0, "λ  entropy scale", minval = 0.01, step = 0.1, group = GRP_ENT, tooltip = "Dimensional constant in ΔS = λ·τ^γ (Eq. 2).")
+float  gammaInput      = input.float(1.0, "γ  entropy-time exponent", minval = 0.1, maxval = 3.0, step = 0.1, group = GRP_ENT, tooltip = "Power-law exponent of entropy growth. γ=1 recovers τ∝t (Eq. 3, property 2).")
+int    slowLenInput    = input.int(50, "Systemic (slow) length", minval = 2, maxval = 300, group = GRP_ENT, tooltip = "Smoothing for the slow systemic entropy component that grounds the base clock (Eq. 4-5).")
+float  wSysInput       = input.float(0.5, "Systemic weight", minval = 0.0, maxval = 1.0, step = 0.1, group = GRP_ENT)
+float  wNeuralInput    = input.float(1.0, "Neural weight", minval = 0.0, maxval = 2.0, step = 0.1, group = GRP_ENT)
+int    normLenInput    = input.int(100, "Clock normalization window", minval = 10, maxval = 300, group = GRP_ENT)
+float  wfAInput        = input.float(9.0, "A  Weber-Fechner curvature", minval = 0.1, step = 0.5, group = GRP_ENT, tooltip = "Larger A ⇒ stronger logarithmic compression of the entropic clock into perceived pace (Eq. 13).")
+
+float  alphaInput      = input.float(0.7, "α  conformable order", minval = 0.05, maxval = 1.0, step = 0.05, group = GRP_NEURON, tooltip = "Conformable derivative order (Eq. 25). α=1 ⇒ ordinary time; α<1 rescales the internal integration clock.")
+float  qInput          = input.float(1.2, "q  Tsallis deformation", minval = 0.2, maxval = 1.8, step = 0.05, group = GRP_NEURON, tooltip = "Tsallis q-derivative parameter (Eq. 31). q=1 ⇒ standard derivative; q≠1 adds nonlinear scale sensitivity.")
+float  dt0Input        = input.float(1.0, "Base time step", minval = 0.05, step = 0.05, group = GRP_NEURON)
+float  tauMInput       = input.float(6.0, "τm  membrane time constant", minval = 0.5, step = 0.5, group = GRP_NEURON, tooltip = "Leak time constant of the LIF membrane (Eq. 24).")
+float  vThInput        = input.float(1.0, "Firing threshold", minval = 0.1, step = 0.1, group = GRP_NEURON, tooltip = "|V| ≥ threshold emits a spike and resets the membrane to rest.")
+int    momLenInput     = input.int(20, "Momentum length (drive)", minval = 1, maxval = 200, group = GRP_NEURON)
+float  gainInput       = input.float(0.6, "Input-current gain", minval = 0.05, step = 0.05, group = GRP_NEURON, tooltip = "Scales the momentum current I(t) driving the neuron.")
+
+bool   showNeuronInput    = input.bool(true,  "Membrane potential V", group = GRP_VIS)
+bool   showDisorderInput  = input.bool(true,  "Market entropy (disorder)", group = GRP_VIS)
+bool   showClockInput     = input.bool(false, "Entropic clock speed", group = GRP_VIS)
+bool   showPerceivedInput = input.bool(false, "Perceived pace (Weber-Fechner)", group = GRP_VIS)
+bool   showSpikesInput    = input.bool(true,  "Spike signals", group = GRP_VIS)
+bool   colorBgInput       = input.bool(true,  "Shade background by disorder", group = GRP_VIS)
+bool   showTableInput     = input.bool(true,  "Readout table", group = GRP_VIS)
+
+// ————— Functions
+// @function Bounded hyperbolic tangent (Pine v6 has no math.tanh). Clamps the argument to
+//           avoid math.exp() overflow, then returns a value in (-1, 1).
+tanhBounded(float x) =>
+    float xc = math.max(-10.0, math.min(10.0, x))
+    float e2 = math.exp(2.0 * xc)
+    (e2 - 1.0) / (e2 + 1.0)
+
+// ————— Layer 1: Market entropy (disorder)  [Sec. 2]
+// Normalized Shannon entropy of the recent log-return distribution. High entropy ⇒ returns are
+// spread evenly across the histogram (disordered); low entropy ⇒ concentrated (ordered/trending).
+float ret = close > 0 and close[1] > 0 ? math.log(close / close[1]) : 0.0
+float mu  = ta.sma(ret, entropyLenInput)
+float sd  = ta.stdev(ret, entropyLenInput)
+
+var array<float> hist = array.new<float>(binsInput, 0.0)
+float entropyRaw = na
+if not na(sd) and sd > 0 and bar_index >= entropyLenInput
+    for i = 0 to binsInput - 1
+        array.set(hist, i, 0.0)
+    for i = 0 to entropyLenInput - 1
+        float z   = (ret[i] - mu) / sd
+        int   idx = int(math.floor((z + Z_MAX) / (2.0 * Z_MAX) * binsInput))
+        idx := int(math.max(0, math.min(binsInput - 1, idx)))
+        array.set(hist, idx, array.get(hist, idx) + 1.0)
+    float h = 0.0
+    for i = 0 to binsInput - 1
+        float p = array.get(hist, i) / entropyLenInput
+        if p > 0
+            h := h - p * math.log(p)                 // Shannon entropy
+    entropyRaw := h / math.log(binsInput)            // normalize to [0, 1]
+float disorder = nz(entropyRaw)
+
+// ————— Layer 2: Entropic time τ = (ΔS/λ)^(1/γ)  [Eq. 3]
+// Entropy production is split (Eq. 4) into a slow systemic component and a fast neural component
+// so the internal clock is grounded in a slow baseline rather than bootstrapped from itself.
+float atrV      = ta.atr(atrLenInput)
+float act       = atrV > 0 ? math.min(ta.tr(true) / atrV, 5.0) : 1.0   // bar activity (bounded)
+float dSneural  = disorder * act                                       // fast, activity-dependent (δτ, Eq. 6)
+float dSsys     = ta.ema(disorder, slowLenInput) * ta.ema(act, slowLenInput)  // slow systemic (τ0, Eq. 5)
+float dS        = wSysInput * dSsys + wNeuralInput * dSneural           // total production (Eq. 4)
+float tauInc    = math.pow(math.max(dS, 0.0) / lambdaInput, 1.0 / gammaInput)  // internal-time increment (Eq. 3)
+
+float xClk = math.max(nz(ta.percentrank(tauInc, normLenInput), 50.0) / 100.0, 0.001)  // relative clock speed [0,1]
+
+// ————— Layer 3: Subjective time Ψ ~ A·ln(τ/τ0)  [Eq. 13]
+float psi = math.log(1.0 + wfAInput * xClk) / math.log(1.0 + wfAInput)  // perceived pace, log-compressed to [0,1]
+
+// ————— Deformed LIF neuron  [Sec. 5-7]
+// The membrane integrates a momentum current I(t) in entropic time. The effective step dt is
+// reshaped by the conformable factor (rate/ref)^(1-α) [Eq. 25] and the Tsallis prefactor
+// 1+(1-q)(rate-ref) [Eq. 31]; the entropic-clock rate xClk plays the role of the (t/t*) ratio.
+float xRef    = 0.5
+float conform = math.pow(math.max(xClk / xRef, 0.001), 1.0 - alphaInput)  // Eq. 25
+float qArg    = 1.0 + (1.0 - qInput) * (xClk - xRef)                      // Eq. 31 prefactor
+float qFac    = math.max(qArg, 0.05)                                      // keep the deformed domain valid (Sec. 7.1)
+float dtEff   = dt0Input * conform * qFac                                 // deformed integration step
+
+float mom   = atrV > 0 ? (close - ta.ema(close, momLenInput)) / atrV : 0.0
+float drive = gainInput * tanhBounded(mom)                               // bounded input current I(t)
+
+var float V     = V_REST
+float     leak  = -(V - V_REST) / tauMInput                              // leak term (Eq. 24)
+float     vNext = V + dtEff * (leak + drive)                             // Euler step in entropic time
+bool      bull  = vNext >=  vThInput                                     // fire up   ⇒ bullish spike
+bool      bear  = vNext <= -vThInput                                     // fire down ⇒ bearish spike
+V := bull or bear ? V_REST : vNext                                       // reset on fire
+
+float vPlot = V / vThInput                                               // membrane scaled so thresholds sit at ±1
+
+// ————— Last-signal bookkeeping
+var string lastSig    = "—"
+var color  lastSigCol = color.gray
+if bull
+    lastSig    := "BULL ▲"
+    lastSigCol := COLOR_BULL
+else if bear
+    lastSig    := "BEAR ▼"
+    lastSigCol := COLOR_BEAR
+
+// ————— Visuals
+plot(showNeuronInput ? vPlot : na, "Membrane V", color = vPlot >= 0 ? COLOR_BULL : COLOR_BEAR, linewidth = 2)
+plot(showDisorderInput ? disorder : na, "Market entropy", color = color.from_gradient(disorder, 0.0, 1.0, color.new(COLOR_CALM, 10), color.new(COLOR_HOT, 0)), linewidth = 1)
+plot(showClockInput ? xClk : na, "Entropic clock speed", color = color.new(COLOR_CLOCK, 0), linewidth = 1)
+plot(showPerceivedInput ? psi : na, "Perceived pace", color = color.new(COLOR_PSI, 0), linewidth = 1)
+
+hline( 1.0, "Bull threshold", color = color.new(COLOR_BULL, 40), linestyle = hline.style_dashed)
+hline(-1.0, "Bear threshold", color = color.new(COLOR_BEAR, 40), linestyle = hline.style_dashed)
+hline( 0.0, "Rest",           color = color.new(color.gray, 60),  linestyle = hline.style_dotted)
+
+plotshape(showSpikesInput and bull ?  SPIKE_LEVEL : na, "Bull spike", style = shape.triangleup,   location = location.absolute, color = COLOR_BULL, size = size.tiny)
+plotshape(showSpikesInput and bear ? -SPIKE_LEVEL : na, "Bear spike", style = shape.triangledown, location = location.absolute, color = COLOR_BEAR, size = size.tiny)
+
+bgcolor(colorBgInput ? color.from_gradient(disorder, 0.0, 1.0, color.new(COLOR_CALM, 95), color.new(COLOR_HOT, 80)) : na, title = "Disorder background")
+
+// ————— Readout table
+var table infoTable = table.new(position.top_right, 2, 9, bgcolor = color.new(color.black, 20), frame_color = color.new(color.gray, 40), frame_width = 1, border_color = color.new(color.gray, 60), border_width = 1)
+if showTableInput and barstate.islast
+    table.cell(infoTable, 0, 0, "Entropic Time · ETDND", text_color = color.white, text_size = size.tiny, bgcolor = color.new(color.gray, 30))
+    table.cell(infoTable, 1, 0, "",                       text_color = color.white, text_size = size.tiny, bgcolor = color.new(color.gray, 30))
+    table.cell(infoTable, 0, 1, "α conformable", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 1, str.tostring(alphaInput, "#.##"), text_color = color.white, text_size = size.tiny)
+    table.cell(infoTable, 0, 2, "q Tsallis", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 2, str.tostring(qInput, "#.##"), text_color = color.white, text_size = size.tiny)
+    table.cell(infoTable, 0, 3, "γ exponent", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 3, str.tostring(gammaInput, "#.##"), text_color = color.white, text_size = size.tiny)
+    table.cell(infoTable, 0, 4, "Entropy", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 4, str.tostring(disorder * 100.0, "#.0") + "%", text_color = color.from_gradient(disorder, 0.0, 1.0, COLOR_CALM, COLOR_HOT), text_size = size.tiny)
+    table.cell(infoTable, 0, 5, "Clock speed", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 5, str.tostring(xClk * 100.0, "#.0") + "%", text_color = COLOR_CLOCK, text_size = size.tiny)
+    table.cell(infoTable, 0, 6, "Perceived", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 6, str.tostring(psi, "#.##"), text_color = COLOR_PSI, text_size = size.tiny)
+    table.cell(infoTable, 0, 7, "Membrane V", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 7, str.tostring(vPlot, "#.##"), text_color = vPlot >= 0 ? COLOR_BULL : COLOR_BEAR, text_size = size.tiny)
+    table.cell(infoTable, 0, 8, "Last signal", text_color = color.silver, text_size = size.tiny)
+    table.cell(infoTable, 1, 8, lastSig, text_color = lastSigCol, text_size = size.tiny)
+
+// ————— Alerts
+alertcondition(bull, "ETDND bull spike", "ETDND: neuron fired UP — bullish spike")
+alertcondition(bear, "ETDND bear spike", "ETDND: neuron fired DOWN — bearish spike")
